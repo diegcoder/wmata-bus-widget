@@ -493,32 +493,64 @@
   function resetRailProgress() { startProgress("rail", v => railP = v, () => railP); }
  
   // ── BUS FETCH ─────────────────────────────────────────
+  // WMATA's real-time predictions endpoint currently returns HTTP 500
+  // ("Error while retrieving predictions") for every stop, so fall back to
+  // the published stop schedule and label those times as scheduled.
+  async function fetchScheduledBuses() {
+    const resp = await fetch(
+      `${WMATA_BASE}/Bus.svc/json/jStopSchedule?StopID=${BUS_STOP}`,
+      { headers: { "api_key": API_KEY } }
+    );
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    const now = new Date();
+    return (data.ScheduleArrivals || [])
+      .filter(a => String(a.RouteID).toUpperCase() === BUS_ROUTE)
+      .map(a => ({ ...a, when: new Date(a.ScheduleTime) }))
+      .filter(a => a.when >= new Date(now.getTime() - 60000))
+      .sort((a, b) => a.when - b.when)
+      .slice(0, 3)
+      .map(a => ({
+        Minutes: Math.max(0, Math.round((a.when - now) / 60000)),
+        DirectionText: a.TripHeadsign
+          ? a.TripHeadsign.toLowerCase().replace(/\b\w/g, c => c.toUpperCase())
+          : "Federal Triangle",
+        Scheduled: true,
+        Clock: a.when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }),
+      }));
+  }
+
   async function fetchBuses() {
     const listEl    = document.getElementById("bus-list");
     const errEl     = document.getElementById("bus-error");
     const updatedEl = document.getElementById("bus-updated");
     errEl.style.display = "none";
- 
+
     try {
-      const resp = await fetch(
-        `${WMATA_BASE}/NextBusService.svc/json/jPredictions?StopID=${BUS_STOP}&api_key=${API_KEY}`
-      );
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
- 
-      const all   = data.Predictions || [];
-      const preds = all
-        .filter(p => String(p.RouteID).toUpperCase() === BUS_ROUTE)
-        .sort((a, b) => Number(a.Minutes) - Number(b.Minutes))
-        .slice(0, 3);
- 
+      let preds = [];
+      try {
+        const resp = await fetch(
+          `${WMATA_BASE}/NextBusService.svc/json/jPredictions?StopID=${BUS_STOP}`,
+          { headers: { "api_key": API_KEY } }
+        );
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        preds = (data.Predictions || [])
+          .filter(p => String(p.RouteID).toUpperCase() === BUS_ROUTE)
+          .sort((a, b) => Number(a.Minutes) - Number(b.Minutes))
+          .slice(0, 3);
+      } catch (_) {
+        preds = [];
+      }
+      if (preds.length === 0) preds = await fetchScheduledBuses();
+
       if (preds.length === 0) {
-        const seen = [...new Set(all.map(p => p.RouteID))].join(", ") || "none";
-        listEl.innerHTML = `<div class="state-msg">No ${BUS_ROUTE} arrivals · routes here: ${seen}</div>`;
+        listEl.innerHTML = `<div class="state-msg">No ${BUS_ROUTE} arrivals showing right now.</div>`;
       } else {
         listEl.innerHTML = preds.map(p => {
           const m   = isNaN(Number(p.Minutes)) ? p.Minutes : Number(p.Minutes);
-          const dir = p.DirectionText || "Federal Triangle";
+          const dir = (p.DirectionText || "Federal Triangle") +
+            (p.Scheduled ? ` · scheduled ${p.Clock}` : "");
           return `
             <div class="arrival-row">
               <div class="arrival-left">
@@ -529,11 +561,11 @@
             </div>`;
         }).join("");
       }
- 
+
       updatedEl.textContent = `Updated ${timeNow()} · refreshes every 20s`;
       resetBusProgress();
       fetchBusAlerts();
- 
+
     } catch (e) {
       listEl.innerHTML    = `<div class="state-msg">Could not load bus data.</div>`;
       errEl.style.display = "block";
@@ -541,7 +573,7 @@
       updatedEl.textContent = `Failed at ${timeNow()}`;
     }
   }
- 
+
   async function fetchBusAlerts() {
     try {
       const resp = await fetch(
