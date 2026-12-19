@@ -49,6 +49,28 @@
       return `${when}${dir}`;
     }
 
+    async function fetchScheduled() {
+      const resp = await fetch(
+        `https://api.wmata.com/Bus.svc/json/jStopSchedule?StopID=${encodeURIComponent(STOP_ID)}`,
+        { headers: { "api_key": WMATA_API_KEY } }
+      );
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      const now = new Date();
+      return (data.ScheduleArrivals || [])
+        .filter(a => String(a.RouteID).toUpperCase() === ROUTE_ID)
+        .map(a => ({ ...a, when: new Date(a.ScheduleTime) }))
+        .filter(a => a.when >= new Date(now.getTime() - 60000))
+        .sort((a, b) => a.when - b.when)
+        .slice(0, 3)
+        .map(a => ({
+          Minutes: Math.max(0, Math.round((a.when - now) / 60000)),
+          DirectionText: (a.TripHeadsign || "Federal Triangle").toLowerCase()
+            .replace(/\b\w/g, c => c.toUpperCase()) +
+            ` · scheduled ${a.when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`,
+        }));
+    }
+
     async function fetchBusTimes() {
       const busEl = document.getElementById("bus-times");
       const errEl = document.getElementById("error");
@@ -65,15 +87,13 @@
         const resp = await fetch(URL, { headers: { "api_key": WMATA_API_KEY } });
 
         if (!resp.ok) {
-          let extra = "";
-          try {
-            const maybeJson = await resp.json();
-            if (maybeJson && maybeJson.Message) extra = `\n${maybeJson.Message}`;
-          } catch (_) {}
-
-          busEl.textContent = "Could not load predictions.";
-          errEl.style.display = "block";
-          errEl.textContent = `WMATA API error: ${resp.status} ${resp.statusText}${extra}`;
+          // Real-time predictions endpoint is erroring; use the schedule.
+          const sched = await fetchScheduled();
+          busEl.innerHTML = sched.length
+            ? sched.map(renderPrediction).join("<br>")
+            : `No ${ROUTE_ID} arrivals showing right now.`;
+          stopNameEl.textContent = "Florida Av NW+W St NW · scheduled times · refreshes every 20 seconds";
+          updatedEl.textContent = `Last updated: ${new Date().toLocaleTimeString()}`;
           return;
         }
 
@@ -91,6 +111,12 @@
 
         // If none, show debug info about what routes WMATA IS returning at this stop
         if (preds.length === 0) {
+          const sched = await fetchScheduled().catch(() => []);
+          if (sched.length) {
+            busEl.innerHTML = sched.map(renderPrediction).join("<br>");
+            updatedEl.textContent = `Last updated: ${new Date().toLocaleTimeString()}`;
+            return;
+          }
           const routesHere = [...new Set(all.map(p => p.RouteID))].sort();
           busEl.textContent = `No ${ROUTE_ID} arrivals showing right now.`;
           debugEl.style.display = "block";
