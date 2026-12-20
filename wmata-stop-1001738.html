@@ -49,25 +49,68 @@
       return `${when}${dir}`;
     }
 
-    async function fetchScheduled() {
-      const resp = await fetch(
-        `https://api.wmata.com/Bus.svc/json/jStopSchedule?StopID=${encodeURIComponent(STOP_ID)}`,
-        { headers: { "api_key": WMATA_API_KEY } }
-      );
+    // Minimal GTFS-Realtime TripUpdates parser: extracts arrival times for one stop/route.
+    function parseVarint(buf, pos) {
+      let result = 0n, shift = 0n;
+      while (pos < buf.length) {
+        const b = buf[pos++];
+        result |= BigInt(b & 0x7f) << shift;
+        if (!(b & 0x80)) break;
+        shift += 7n;
+      }
+      return [result, pos];
+    }
+    function* fields(buf) {
+      let pos = 0;
+      while (pos < buf.length) {
+        let tag; [tag, pos] = parseVarint(buf, pos);
+        const num = Number(tag >> 3n), wire = Number(tag & 7n);
+        if (wire === 0) { let v; [v, pos] = parseVarint(buf, pos); yield [num, v]; }
+        else if (wire === 2) { let len; [len, pos] = parseVarint(buf, pos); const start = pos; pos += Number(len); yield [num, buf.subarray(start, pos)]; }
+        else if (wire === 5) { pos += 4; }
+        else if (wire === 1) { pos += 8; }
+        else break;
+      }
+    }
+    const dec = new TextDecoder();
+    function realtimeArrivals(buf, stopId, routeId) {
+      const out = [];
+      for (const [fn, entity] of fields(buf)) {
+        if (fn !== 2) continue; // FeedMessage.entity
+        for (const [en, tu] of fields(entity)) {
+          if (en !== 3) continue; // FeedEntity.trip_update
+          let route = null; const stops = [];
+          for (const [tn, tv] of fields(tu)) {
+            if (tn === 1) { // TripUpdate.trip
+              for (const [dn, dv] of fields(tv)) if (dn === 5) route = dec.decode(dv);
+            } else if (tn === 2) { // stop_time_update
+              let sid = null, time = null;
+              for (const [sn, sv] of fields(tv)) {
+                if (sn === 4) sid = dec.decode(sv);
+                else if (sn === 2 || sn === 3) { // arrival / departure
+                  for (const [an, av] of fields(sv)) if (an === 2) time = Number(av);
+                }
+              }
+              if (sid === stopId && time) stops.push(time);
+            }
+          }
+          if (route === routeId) out.push(...stops);
+        }
+      }
+      return out.sort((a, b) => a - b);
+    }
+    async function fetchRealtime() {
+      const resp = await fetch("https://api.wmata.com/gtfs/bus-gtfsrt-tripupdates.pb",
+        { headers: { "api_key": WMATA_API_KEY } });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      const now = new Date();
-      return (data.ScheduleArrivals || [])
-        .filter(a => String(a.RouteID).toUpperCase() === ROUTE_ID)
-        .map(a => ({ ...a, when: new Date(a.ScheduleTime) }))
-        .filter(a => a.when >= new Date(now.getTime() - 60000))
-        .sort((a, b) => a.when - b.when)
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      const now = Date.now();
+      return realtimeArrivals(buf, STOP_ID, ROUTE_ID)
+        .filter(t => t * 1000 >= now - 60000)
         .slice(0, 3)
-        .map(a => ({
-          Minutes: Math.max(0, Math.round((a.when - now) / 60000)),
-          DirectionText: (a.TripHeadsign || "Federal Triangle").toLowerCase()
-            .replace(/\b\w/g, c => c.toUpperCase()) +
-            ` · scheduled ${a.when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`,
+        .map(t => ({
+          Minutes: Math.max(0, Math.round((t * 1000 - now) / 60000)),
+          DirectionText: "Federal Triangle",
         }));
     }
 
@@ -87,12 +130,12 @@
         const resp = await fetch(URL, { headers: { "api_key": WMATA_API_KEY } });
 
         if (!resp.ok) {
-          // Real-time predictions endpoint is erroring; use the schedule.
-          const sched = await fetchScheduled();
+          // Predictions endpoint is erroring; use GTFS-Realtime trip updates.
+          const sched = await fetchRealtime();
           busEl.innerHTML = sched.length
             ? sched.map(renderPrediction).join("<br>")
             : `No ${ROUTE_ID} arrivals showing right now.`;
-          stopNameEl.textContent = "Florida Av NW+W St NW · scheduled times · refreshes every 20 seconds";
+          stopNameEl.textContent = "Florida Av NW+W St NW · real-time · refreshes every 20 seconds";
           updatedEl.textContent = `Last updated: ${new Date().toLocaleTimeString()}`;
           return;
         }
@@ -111,7 +154,7 @@
 
         // If none, show debug info about what routes WMATA IS returning at this stop
         if (preds.length === 0) {
-          const sched = await fetchScheduled().catch(() => []);
+          const sched = await fetchRealtime().catch(() => []);
           if (sched.length) {
             busEl.innerHTML = sched.map(renderPrediction).join("<br>");
             updatedEl.textContent = `Last updated: ${new Date().toLocaleTimeString()}`;
